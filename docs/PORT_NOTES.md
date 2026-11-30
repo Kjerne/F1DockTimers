@@ -264,10 +264,10 @@ runtime is not bundled (present on nearly every PC; app-local it adds about 1 MB
 | Notifications (session reminders, results top 3) | `services/notifier.py` | Done (shares `notified.json`) |
 | Updater (GitHub releases, download, verify, silent setup) | `services/updater.py` | Done for installed copies; build folders open the release page |
 | i18n: language files, `lang/_template.txt` | `i18n.py`, `tools/make_lang_template.py` | Done (generator reads the C++ sources) |
-| Start with Windows | `services/autostart.py` | Done (Run key); the Store copy's StartupTask comes with MSIX |
+| Start with Windows | `services/autostart.py` | Done (Run key); the Store copy opens Settings > Apps > Startup for its StartupTask |
 | First-run behaviour (open the panel once), `--show`, `--minimized`, start minimized | `app.py` | Done |
 | Idle memory trim | `services/memory.py` | Done |
-| MSIX / Microsoft Store package | `build/build-msix.ps1`, `build/store/` | Not started |
+| MSIX / Microsoft Store package | `build/build-msix.ps1`, `build/store/` | Done (`packaging/build-msix.ps1`) |
 | Inno Setup installer | `build/installer.iss` | Done (`packaging/installer.iss`), tested on this PC with a separate test build |
 | Portable build | `build/F1DockTimers-portable.spec` | `F1DockTimers-<version>-portable.zip` (a folder, not a single exe) |
 
@@ -277,7 +277,7 @@ runtime is not bundled (present on nearly every PC; app-local it adds about 1 MB
   cannot swap them in place; it opens the release page for them (the Python build's portable exe
   replaces itself). Python 1.0.x portable users get the same: their updater finds no
   `-portable.exe` in 1.1.0 and opens the page.
-- The Store copy's StartupTask and the MSIX package are not ported yet.
+- The Store copy shows "Start with Windows" unticked; it opens Settings > Apps > Startup instead of reading the StartupTask state.
 - Phase 3 left some non-ASCII text in `app.cpp` and the settings dialog double-encoded (for
   example `Â·` instead of `·` in the window title and hints); phase 6 fixed it.
 - Python's dialog creates the "Team colour chips" box but never puts it on the page; the port keeps

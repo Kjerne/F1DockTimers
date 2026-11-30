@@ -53,6 +53,7 @@ public:
 
 Q_SIGNALS:
     void closeRequested();
+    void quitRequested();                    // the X button, confirmed: exit the whole app
     void settingsRequested();
     void refreshRequested();
     void pinToggled(bool on);
@@ -89,6 +90,7 @@ private:
     QString m_updateVersion;
     IconButton* m_pinBtn = nullptr;
     IconButton* m_gearBtn = nullptr;
+    void askClose();
     QPointer<SettingsForm> m_settingsForm;   // kept while it has unsaved edits, so they survive a tab switch
     QString m_prevView = QStringLiteral("schedule");
     QWidget* m_settingsBar = nullptr;

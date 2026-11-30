@@ -29,6 +29,11 @@ public:
     void setStatus(std::optional<bool> loading, std::optional<QString> error = std::nullopt,
                    std::optional<bool> offline = std::nullopt);
     double lastUpdated() const;
+    // The last answer from each data source, for Settings › About (not saved). `status` is the
+    // HTTP code (0 = no connection), `reason` the client's short text ("http 502", "net", ...).
+    void noteSource(const QString& url, int status, const QString& reason = {});
+    static QString sourceName(const QString& url);   // "Jolpica", "OpenF1", ... or empty
+    QJsonObject sources;   // name -> {ok_at, error_at, status, reason, url}
 
     const Race* race() const { return m_race ? &*m_race : nullptr; }
     Race* raceMut() { return m_race ? &*m_race : nullptr; }

@@ -12,19 +12,20 @@ quarter of the download, about half the memory and a faster start.
 ## Screenshots
 
 <p>
-  <img src="docs/screenshots/panel-schedule.png" width="300" alt="Schedule tab: circuit, start lights, countdown, session times and weather">
-  <img src="docs/screenshots/panel-weather.png" width="300" alt="Weather tab: race outlook hour by hour and every session's forecast or measured weather">
-  <img src="docs/screenshots/panel-grid.png" width="300" alt="Last tab, Grid: the starting grid with penalties, Official or Provisional">
+  <img src="docs/screenshots/panel-schedule.png" width="24%" alt="Schedule tab: circuit, start lights, countdown, session times and weather">
+  <img src="docs/screenshots/panel-weather.png" width="24%" alt="Weather tab: race outlook hour by hour and every session's forecast or measured weather">
+  <img src="docs/screenshots/panel-live.png" width="24%" alt="Live tab: final classification of the last session">
+  <img src="docs/screenshots/panel-grid.png" width="24%" alt="Last tab, Grid: the starting grid with penalties, Official or Provisional">
 </p>
 <p>
-  <img src="docs/screenshots/panel-live.png" width="300" alt="Live tab: final classification of the last session">
-  <img src="docs/screenshots/panel-results.png" width="300" alt="Last race result">
-  <img src="docs/screenshots/panel-drivers.png" width="300" alt="Driver standings">
+  <img src="docs/screenshots/panel-results.png" width="24%" alt="Last race result">
+  <img src="docs/screenshots/panel-drivers.png" width="24%" alt="Driver standings">
+  <img src="docs/screenshots/panel-constructors.png" width="24%" alt="Constructor standings">
 </p>
 <p>
-  <img src="docs/screenshots/panel-constructors.png" width="300" alt="Constructor standings">
-  <img src="docs/screenshots/settings-taskbar.png" width="300" alt="Taskbar countdown settings">
-  <img src="docs/screenshots/settings-f1.png" width="300" alt="Formula 1 settings: weather updates, spoiler-free mode, notifications">
+  <img src="docs/screenshots/settings-taskbar.png" width="24%" alt="Taskbar countdown settings">
+  <img src="docs/screenshots/settings-f1.png" width="24%" alt="Formula 1 settings: weather updates, spoiler-free mode, notifications">
+  <img src="docs/screenshots/settings-live.png" width="24%" alt="Live data settings: where live timing comes from">
 </p>
 
 The taskbar countdown in three styles:

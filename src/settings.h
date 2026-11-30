@@ -11,6 +11,9 @@
 
 namespace f1 {
 
+// Longest live-timing delay (seconds) the user can set to line the data up with a stream.
+inline constexpr int MAX_LIVE_DELAY_S = 600;
+
 // X(type, name, default). Order and defaults match f1win/settings.py.
 #define F1_SETTINGS(X)                                                        \
     /* General */                                                             \
@@ -82,6 +85,8 @@ namespace f1 {
     X(QString, live_source, QStringLiteral("openf1"))                         \
     X(QString, openf1_plan, QStringLiteral("free"))                           \
     X(QString, openf1_username, QString())                                    \
+    X(int, live_delay_s, 0)                                                   \
+    X(bool, load_older_rounds, true)                                          \
     X(bool, debug_force_tabs, false)                                          \
     /* Updates */                                                             \
     X(bool, check_updates, true)                                              \

@@ -142,6 +142,19 @@ std::optional<Race> parseNextRace(const QJsonValue& data) {
     return parseRace(races.toArray().first());
 }
 
+QJsonObject parseSeasonRaces(const QJsonValue& data) {
+    // {rows: [{round, name, date_ts}]} for a season's calendar (round picker labels).
+    QJsonArray rows;
+    for (const QJsonValue& rv : bounded(path(data, {kMR, QStringLiteral("RaceTable"), QStringLiteral("Races")}), 40)) {
+        const auto race = parseRace(rv);
+        if (!race) continue;
+        rows.append(QJsonObject{{QStringLiteral("round"), race->round},
+                                {QStringLiteral("name"), race->name},
+                                {QStringLiteral("date_ts"), sessionTs(race->rawSessions, QStringLiteral("race")).value_or(0)}});
+    }
+    return {{QStringLiteral("rows"), rows}};
+}
+
 std::optional<Race> firstFutureRace(const QJsonValue& data, qint64 now) {
     const QJsonValue races = path(data, {kMR, QStringLiteral("RaceTable"), QStringLiteral("Races")});
     for (const QJsonValue& r : bounded(races, 40)) {

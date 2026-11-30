@@ -1,5 +1,7 @@
 #include "store.h"
 
+#include <QUrl>
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -62,6 +64,32 @@ void DataStore::setStatus(std::optional<bool> loading, std::optional<QString> er
     if (error) status.insert(QStringLiteral("error"), *error);
     if (offline) status.insert(QStringLiteral("offline"), *offline);
     Q_EMIT changed(QStringLiteral("status"));
+}
+
+QString DataStore::sourceName(const QString& url) {
+    const QString host = QUrl(url).host();
+    if (host == u"api.jolpi.ca") return QStringLiteral("Jolpica");
+    if (host == u"api.openf1.org") return QStringLiteral("OpenF1");
+    if (host == u"livetiming.formula1.com") return QStringLiteral("F1 live timing");
+    if (host.endsWith(u"open-meteo.com")) return QStringLiteral("Open-Meteo");
+    return {};
+}
+
+void DataStore::noteSource(const QString& url, int status, const QString& reason) {
+    const QString name = sourceName(url);
+    if (name.isEmpty()) return;
+    QJsonObject s = sources.value(name).toObject();
+    if (status == 200) {
+        s.insert(QStringLiteral("ok_at"), wallNow());
+    } else {
+        s.insert(QStringLiteral("error_at"), wallNow());
+        s.insert(QStringLiteral("status"), status);
+        s.insert(QStringLiteral("reason"), reason.left(40));
+        // Path only: never a query string (it could hold a name or a date range).
+        s.insert(QStringLiteral("url"), QUrl(url).path().left(80));
+    }
+    sources.insert(name, s);
+    Q_EMIT changed(QStringLiteral("sources"));
 }
 
 double DataStore::lastUpdated() const {

@@ -19,6 +19,8 @@ extern const char* const FLAG_SVG;
 extern const char* const PIN_SVG;
 extern const char* const GEAR_SVG;
 extern const char* const REFRESH_SVG;
+extern const char* const MINIMIZE_SVG;
+extern const char* const CLOSE_SVG;
 
 QPixmap svgPixmap(const QString& svg, int size, double dpr = 1.0);
 

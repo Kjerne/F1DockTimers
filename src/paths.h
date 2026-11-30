@@ -17,5 +17,7 @@ QString resourceDir();
 // Built-in languages: <exe dir>/lang
 QString builtinLangDir();
 QString userLangDir();
+// Finished rounds kept on this PC: <cache>/archive (see services/archive.h).
+QString archiveDir();
 
 }  // namespace f1::paths

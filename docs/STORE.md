@@ -1,10 +1,5 @@
 # Publishing F1DockTimers in the Microsoft Store
 
-> **Note (1.1.0):** the Microsoft Store package is not ported to the C++ build yet. The steps below
-> describe the Python 1.0.x MSIX (its `build/build-msix.ps1` is in the 1.0.8 sources). The Store
-> logos and manifest moved to `packaging/store/`. Until a C++ MSIX exists, the Store keeps
-> serving 1.0.8.
-
 The Store version is signed by Microsoft, so Windows shows **no SmartScreen warning**, and the
 Store keeps it updated. The app notices it runs from the Store: its own update check switches
 off, and "Start with Windows" opens Windows' Settings > Apps > Startup (the Store version starts
@@ -23,17 +18,19 @@ through its package's start-up task).
 
 ## Each release
 
-1. Build the app: `.\build\build.ps1`
+1. Build the app: `powershell -ExecutionPolicy Bypass -File packaging\build.ps1`
 2. Build the Store package (the identity from step 3 is already filled in as the default:
-   `Kjerne.F1DockTimers`, Store ID `9PD3M7J1SF52`):
+   `Kjerne.F1DockTimers`, Store ID `9PD3M7J1SF52`; `-Build` runs step 1 first):
 
    ```powershell
-   .\build\build-msix.ps1
+   powershell -ExecutionPolicy Bypass -File packaging\build-msix.ps1
    ```
 
    This writes `dist\F1DockTimers-<version>.msix`. It is unsigned on purpose; the Store signs it.
 3. In Partner Center: **Start a submission**, upload the `.msix` under **Packages**, and submit.
    The version must be higher than the last submitted one.
+4. Screenshots: `python tools/make_store_shots.py` writes 1920x1080 listing images to
+   `packaging/store/listing/screenshots/` from `docs/screenshots/`. The first one is the Store card.
 
 ## Store listing (first submission)
 
@@ -42,9 +39,9 @@ through its package's start-up task).
 - **Privacy policy URL:** `https://github.com/Kjerne/F1DockTimers/blob/main/PRIVACY.md`
 - **Description:** Formula 1 schedule, standings, live timing and a session countdown in your
   Windows taskbar. Free, open source, no ads, no tracking.
-- **Screenshots:** the images in `docs/screenshots/`.
+- **Screenshots:** the images in `packaging/store/listing/screenshots/` (see step 4 above).
 - **Restricted capability `runFullTrust`:** Partner Center asks why. Answer: *F1DockTimers is a
-  classic Win32 desktop app (Python/Qt) packaged as MSIX; runFullTrust is required for desktop apps.*
+  classic Win32 desktop app (C++/Qt) packaged as MSIX; runFullTrust is required for desktop apps.*
 
 ## What differs in the Store version
 

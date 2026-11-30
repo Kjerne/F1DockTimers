@@ -7,6 +7,7 @@
 #include "../../core/weekend.h"
 
 #include <QHBoxLayout>
+#include <algorithm>
 
 namespace f1::ui {
 
@@ -42,6 +43,8 @@ LiveTab::LiveTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
         header(T(QStringLiteral("LIVE TIMING")));
         const QString problem = s(live, "error");
         const bool near = race && nearSession(sessions, now);
+        // Also here: with a long delay the view can roll back to before the session data came in.
+        if (near || ctx->settings->live_delay_s > 0) delayBar();
         if (near && !problem.isEmpty()) {
             lay->addWidget(new Wrap(T(QStringLiteral("A session is running, but live timing is not available.")), t, 13, t.onSurface));
         } else {
@@ -80,6 +83,7 @@ LiveTab::LiveTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
     if (!flag.isEmpty()) hl->addWidget(new Text(flag, t, 12, false, t.muted));
     hl->addStretch(1);
     lay->addWidget(head);
+    delayBar();   // at the top: it is set while watching, without scrolling past the order
     const QJsonArray msgs = live.value(QStringLiteral("messages")).toArray();
     if (!msgs.isEmpty()) {
         auto* m = new Wrap(msgs.first().toString(), t, 11, t.muted);
@@ -212,6 +216,37 @@ void LiveTab::lastSession() {
                {{"name", s(sess, "name")}, {"when", fmtDatetime(start, ctx->zone(), ctx->twelve(), true)}}));
         classificationRows(rows);
     }
+}
+
+void LiveTab::delayBar() {
+    // Hold the timing back to match the broadcast being watched (Settings::live_delay_s).
+    const int delay = ctx->settings->live_delay_s;
+    auto* bar = new QWidget();
+    bar->setToolTip(T(QStringLiteral("TV and streams run behind live timing. Note when a car crosses the line on screen and here, "
+                                     "and add the difference. Changes apply at once; also in Settings › Live data.")));
+    auto* hl = new QHBoxLayout(bar);
+    hl->setContentsMargins(0, 0, 0, t.px(4));
+    hl->setSpacing(t.px(4));
+    hl->addWidget(new Text(T(QStringLiteral("Stream delay")), t, 11, false, t.muted));
+    auto step = [this, hl, delay](const QString& label, int by) {
+        auto* b = new PillButton(label, t);
+        const int to = std::clamp(delay + by, 0, MAX_LIVE_DELAY_S);
+        b->setEnabled(to != delay);
+        connect(b, &PillButton::clicked, this, [this, to] {
+            ctx->setLiveDelay(to);
+            Q_EMIT rebuildRequested();
+        });
+        hl->addWidget(b);
+    };
+    step(QStringLiteral("−5"), -5);
+    step(QStringLiteral("−1"), -1);
+    hl->addWidget(new Text(delay > 0 ? T(QStringLiteral("{seconds} s"), {{"seconds", QString::number(delay)}}) : T(QStringLiteral("Off")),
+                           t, 12, true, delay > 0 ? t.accent : t.onSurface, Qt::AlignCenter), 0);
+    step(QStringLiteral("+1"), 1);
+    step(QStringLiteral("+5"), 5);
+    if (delay > 0) step(T(QStringLiteral("Off")), -delay);
+    hl->addStretch(1);
+    lay->addWidget(bar);
 }
 
 void LiveTab::tick(qint64 now) {

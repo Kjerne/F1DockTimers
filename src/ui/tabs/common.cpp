@@ -4,6 +4,8 @@
 #include "../../core/pyjson.h"
 #include "../../core/teams.h"
 
+#include <QHBoxLayout>
+
 namespace f1::ui {
 
 namespace {
@@ -28,8 +30,22 @@ Chip* Ctx::chip(const QJsonObject& row, const QString& explicitColor) const {
     return new Chip(color, *theme);
 }
 
+QString problemText(int status) {
+    if (status == 0) return T(QStringLiteral("no connection"));
+    if (status == 429) return T(QStringLiteral("too many requests (429)"));
+    if (status >= 500) return T(QStringLiteral("server error {code} on their side"), {{"code", QString::number(status)}});
+    return T(QStringLiteral("error {code}"), {{"code", QString::number(status)}});
+}
+
 QString emptyMessage(const QJsonObject& d, const QString& noneText) {
-    if (d.value(QStringLiteral("failed")).toBool()) return T(QStringLiteral("Couldn't reach F1 data right now. Retrying automatically."));
+    if (d.value(QStringLiteral("failed")).toBool()) {
+        const int code = d.value(QStringLiteral("error_status")).toInt();
+        const QString src = d.value(QStringLiteral("error_source")).toString();
+        if (src.isEmpty() || !d.contains(QStringLiteral("error_status")))
+            return T(QStringLiteral("Couldn't reach F1 data right now. Retrying automatically."));
+        return T(QStringLiteral("{source} did not answer: {problem}. Retrying automatically."),
+                 {{"source", src}, {"problem", problemText(code)}});
+    }
     if (d.value(QStringLiteral("loaded")).toBool()) return noneText;
     return QStringLiteral("Loading…");
 }
@@ -92,6 +108,83 @@ void Tab::sessionPills(const QList<std::pair<QString, QString>>& items, const QS
     }
     hl->addStretch(1);
     lay->addWidget(bar);
+}
+
+QJsonArray Tab::seasonRaces(int season) {
+    const QString sv = QString::number(season);
+    ctx->wantRound(QStringLiteral("season_races"), sv, QString());
+    const QJsonObject d = ctx->store->get(QStringLiteral("season_races_") + sv);
+    return s(d, "pick_key") == sv ? d.value(QStringLiteral("rows")).toArray() : QJsonArray();
+}
+
+RoundPick Tab::roundPicker() {
+    // Latest = the round the "results" key holds; ◀ walks back through it and earlier seasons.
+    if (!ctx->settings->load_older_rounds) return {};   // switched off: latest only, nothing asked for
+    const QJsonObject res = ctx->store->get(QStringLiteral("results"));
+    const int s0 = s(res, "season").toInt(), r0 = s(res, "round").toInt();
+    if (s0 < 1950 || r0 < 1 || (s0 == 1950 && r0 == 1)) return {};
+    int ps = 0, pr = 0;
+    if (const QStringList bits = ctx->picks.value(QStringLiteral("round")).split(u'-'); bits.size() == 2) {
+        ps = bits[0].toInt();
+        pr = bits[1].toInt();
+    }
+    const bool picked = ps >= 1950 && pr >= 1 && (ps < s0 || (ps == s0 && pr < r0));
+    const int S = picked ? ps : s0, R = picked ? pr : r0;
+
+    QString name = !picked ? s(res, "race_name") : QString();
+    if (name.isEmpty())
+        for (const QJsonValue& v : seasonRaces(S))
+            if (s(v.toObject(), "round").toInt() == R) name = s(v.toObject(), "name");
+
+    // Where ◀ and ▶ lead (0 = nowhere, or not known until that season's race list is in).
+    int prevS = S, prevR = R - 1, nextS = S, nextR = R + 1;
+    if (R <= 1) {
+        const qsizetype n = S > 1950 ? seasonRaces(S - 1).size() : 0;
+        prevS = S - 1;
+        prevR = static_cast<int>(n);
+    }
+    if (S < s0) {
+        const qsizetype n = seasonRaces(S).size();
+        if (n == 0) nextR = 0;
+        else if (R >= n) nextS = S + 1, nextR = 1;
+    } else if (R >= r0) {
+        nextR = 0;
+    }
+
+    auto* bar = new QWidget();
+    bar->setToolTip(T(QStringLiteral("Pick a round: standings after it and its results. The pick is shared by Drivers, "
+                                     "Constructors and Last. Rounds already seen are kept on this PC.")));
+    auto* hl = new QHBoxLayout(bar);
+    hl->setContentsMargins(0, 0, 0, t.px(4));
+    hl->setSpacing(t.px(4));
+    auto go = [this, hl, s0, r0](const QString& label, int toS, int toR) {
+        auto* b = new PillButton(label, t);
+        b->setEnabled(toS >= 1950 && toR >= 1);
+        connect(b, &PillButton::clicked, this, [this, toS, toR, s0, r0] {
+            if (toS > s0 || (toS == s0 && toR >= r0)) ctx->picks.remove(QStringLiteral("round"));
+            else ctx->picks.insert(QStringLiteral("round"), QStringLiteral("%1-%2").arg(toS).arg(toR));
+            Q_EMIT rebuildRequested();
+        });
+        hl->addWidget(b);
+    };
+    go(QStringLiteral("◀"), prevS, prevR);
+    QString label = T(QStringLiteral("Round {round}"), {{"round", QString::number(R)}});
+    if (S != s0) label = QString::number(S) + QStringLiteral(" · ") + label;
+    if (!name.isEmpty()) label += QStringLiteral(" · ") + name;
+    hl->addWidget(new Text(label, t, 12, true, picked ? t.accent : t.onSurface));
+    go(QStringLiteral("▶"), nextS, nextR);
+    if (picked) go(T(QStringLiteral("Latest")), s0, r0);
+    hl->addStretch(1);
+    lay->addWidget(bar);
+    return picked ? RoundPick{QString::number(S), QString::number(R)} : RoundPick{};
+}
+
+QJsonObject Tab::pickedData(const QString& latestKey, const QString& pickKey, const RoundPick& pick) {
+    if (pick.isEmpty()) return ctx->store->get(latestKey);
+    const QJsonObject d = ctx->store->get(pickKey);
+    if (s(d, "pick_key") == pick.season + u'-' + pick.round) return d;
+    ctx->wantRound(pickKey, pick.season, pick.round);
+    return DataStore::empty(pickKey);   // loaded: false -> "Loading…"
 }
 
 void Tab::classificationRows(const QJsonArray& rows) {

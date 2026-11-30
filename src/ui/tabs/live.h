@@ -17,6 +17,7 @@ public:
 
 private:
     void lastSession();
+    void delayBar();
     Text* m_clockLabel = nullptr;
     QJsonObject m_clock;
 };

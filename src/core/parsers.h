@@ -26,6 +26,7 @@ QJsonObject parseConstructorStandings(const QJsonValue& data);
 // `entries` is "Results" for a race, "SprintResults" for a sprint.
 QJsonObject parseResults(const QJsonValue& data, const char* entries = "Results");
 QJsonObject parseQualifying(const QJsonValue& data);
+QJsonObject parseSeasonRaces(const QJsonValue& data);   // {rows: [{round, name, date_ts}]}
 // Official starting grid from a finished race's `grid` field (0 = pit lane).
 QJsonArray gridFromResults(const QJsonObject& results);
 

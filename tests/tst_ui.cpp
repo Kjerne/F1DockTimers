@@ -461,6 +461,31 @@ private Q_SLOTS:
         QCOMPARE(tab->findChildren<Chip*>().size(), rows.size());   // OpenF1 rows keep their team colour
     }
 
+    void roundPickerAsksForThePickedRound() {
+        Fixture f;
+        const QJsonObject res = loaded(parsers::parseResults(t::fx("results.json")));
+        f.store.set(QStringLiteral("results"), res);
+        const int latest = res["round"_L1].toString().toInt();
+        QStringList asked;
+        f.ctx.wantRound = [&asked](const QString& what, const QString& season, const QString& round) {
+            asked << what + u':' + season + u'-' + round;
+        };
+        auto tab = std::make_unique<DriversTab>(&f.ctx);
+        QVERIFY(!pill(tab.get(), QStringLiteral("▶"))->isEnabled());   // already at the latest round
+        Q_EMIT pill(tab.get(), QStringLiteral("◀"))->clicked();
+        QCOMPARE(f.ctx.picks.value(QStringLiteral("round")), res["season"_L1].toString() + u'-' + QString::number(latest - 1));
+        tab = std::make_unique<DriversTab>(&f.ctx);
+        const QString want = QStringLiteral("pick_drivers:") + res["season"_L1].toString() + u'-' + QString::number(latest - 1);
+        QVERIFY2(asked.contains(want), qPrintable(asked.join(u' ')));
+        QVERIFY(pill(tab.get(), QStringLiteral("Latest")));
+        Q_EMIT pill(tab.get(), QStringLiteral("Latest"))->clicked();
+        QVERIFY(!f.ctx.picks.contains(QStringLiteral("round")));
+        // Switched off in Settings: no picker, the latest round only.
+        f.settings.load_older_rounds = false;
+        tab = std::make_unique<DriversTab>(&f.ctx);
+        QVERIFY(!pill(tab.get(), QStringLiteral("◀")));
+    }
+
     void lastTabWeekendPills() {
         Fixture f;
         QJsonObject res = loaded(parsers::parseResults(t::fx("results.json")));
@@ -475,14 +500,14 @@ private Q_SLOTS:
 
         // Without OpenF1's list: Jolpica's sessions only (Quali, Grid, Race).
         auto tab = std::make_unique<ResultsTab>(&f.ctx);
-        QCOMPARE(tab->findChildren<PillButton*>().size(), 3);
+        QCOMPARE(tab->findChildren<PillButton*>().size(), 3 + 2);   // + the round picker's arrows
         QVERIFY(pill(tab.get(), QStringLiteral("Grid")) && pill(tab.get(), QStringLiteral("Quali")));
 
         f.store.set(QStringLiteral("weekends"),
                     loaded({{"rounds", QJsonObject{{round, 1270}}},
                             {"meetings", QJsonObject{{"1270", weekendWith(ofRows, res["date_ts"_L1].toInteger())}}}}));
         tab = std::make_unique<ResultsTab>(&f.ctx);
-        QCOMPARE(tab->findChildren<PillButton*>().size(), 6);   // FP1 FP2 FP3 Quali Grid Race
+        QCOMPARE(tab->findChildren<PillButton*>().size(), 6 + 2);   // FP1 FP2 FP3 Quali Grid Race, arrows
         QVERIFY(texts(tab.get()).contains(QStringLiteral("LAST RACE · BRAZILIAN GRAND PRIX")));
         Q_EMIT pill(tab.get(), QStringLiteral("Grid"))->clicked();
         QCOMPARE(f.ctx.picks.value(QStringLiteral("last")), QStringLiteral("grid"));

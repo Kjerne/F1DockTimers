@@ -8,8 +8,12 @@
 
 #include <QDate>
 #include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QRegularExpression>
 #include <QLoggingCategory>
 #include <QUrl>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -59,7 +63,11 @@ Poller::Poller(DataStore* store, Settings* settings, HttpApi* http, QObject* par
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(1500);
     connect(&m_saveTimer, &QTimer::timeout, this, [this] { m_store->saveCache(); });
+    m_delayTimer.setSingleShot(true);
+    connect(&m_delayTimer, &QTimer::timeout, this, &Poller::releaseDelayed);
     m_http->setOpenf1Plan(settings->openf1_plan);
+    if (!store->writeFile.isEmpty())
+        m_archive = Archive(QDir(QFileInfo(store->writeFile).absolutePath()).filePath(QStringLiteral("archive")));
     m_lastWall = nowSec();
     m_lastMono = mono();
     scheduleFromCache();
@@ -142,13 +150,15 @@ void Poller::get(const QString& name, const QString& url, HttpApi::Ok ok, HttpAp
     if (auth && !m_token.isEmpty()) headers.append({"Authorization", "Bearer " + m_token.toUtf8()});
     m_http->getJson(
         url,
-        [this, name, gen, scoped, ok](const QJsonValue& data) {
+        [this, name, gen, scoped, ok, url](const QJsonValue& data) {
             busy.remove(name);
+            m_store->noteSource(url, 200);
             if (scoped && gen != m_generation) return;
             ok(data);
         },
-        [this, name, gen, scoped, fail](const QString& reason, int status) {
+        [this, name, gen, scoped, fail, url](const QString& reason, int status) {
             busy.remove(name);
+            m_store->noteSource(url, status, reason);
             if (scoped && gen != m_generation) return;
             m_store->setStatus(std::nullopt, std::nullopt, m_http->isOffline());
             if (fail) fail(reason, status);
@@ -189,6 +199,11 @@ void Poller::resetPerRace() {
 }
 
 void Poller::resetLive() {
+    m_liveHist.clear();
+    m_liveShown = 0;
+    m_liveBase = {};
+    m_delayTimer.stop();
+    m_ofLatest = 0;
     m_driversMap.reset();
     m_ofPositions.reset();
     m_ofIntervals.reset();
@@ -311,16 +326,47 @@ void Poller::dataset(const QString& name, const QString& url, std::function<QJso
     get(name, url,
         [this, name, parse](const QJsonValue& data) {
             QJsonObject parsed = parse(data);
+            if (keepPreviousSeason(name, parsed)) return;
+            archiveLatest(name, parsed);
             parsed.insert(QStringLiteral("loaded"), true);
             parsed.insert(QStringLiteral("failed"), false);
             attempts.remove(name);
             m_store->set(name, parsed);
             dirty();
         },
-        [this, name](const QString&, int) {
+        [this, name, url](const QString&, int status) {
             due[name] = mono() + retryDelay(name);
-            m_store->set(name, failedState(name), false);
+            QJsonObject out = failedState(name);
+            out.insert(QStringLiteral("error_status"), status);
+            out.insert(QStringLiteral("error_source"), DataStore::sourceName(url));
+            m_store->set(name, out, false);
         });
+}
+
+bool Poller::keepPreviousSeason(const QString& name, const QJsonObject& parsed) {
+    // Season rollover: Jolpica's "current" moves to the new season before its first race, with no
+    // standings or results yet. Keep showing the last season's until the new one has a race.
+    if (name != u"drivers" && name != u"constructors" && name != u"results") return false;
+    if (!parsed.value(QStringLiteral("rows")).toArray().isEmpty()) return false;
+    QJsonObject old = m_store->get(name);
+    if (old.value(QStringLiteral("rows")).toArray().isEmpty()) return false;
+    old.insert(QStringLiteral("loaded"), true);
+    old.insert(QStringLiteral("failed"), false);
+    attempts.remove(name);
+    m_store->set(name, old);
+    dirty();
+    return true;
+}
+
+void Poller::archiveLatest(const QString& name, const QJsonObject& parsed) {
+    static const QMap<QString, QString> kinds{{QStringLiteral("drivers"), QStringLiteral("drivers")},
+                                              {QStringLiteral("constructors"), QStringLiteral("constructors")},
+                                              {QStringLiteral("results"), QStringLiteral("results")},
+                                              {QStringLiteral("last_qualifying"), QStringLiteral("qualifying")},
+                                              {QStringLiteral("last_sprint"), QStringLiteral("sprint")}};
+    if (!kinds.contains(name) || parsed.value(QStringLiteral("rows")).toArray().isEmpty()) return;
+    m_archive.put(parsed.value(QStringLiteral("season")).toString(), parsed.value(QStringLiteral("round")).toString(),
+                  kinds.value(name), parsed);
 }
 
 void Poller::loadGrid(bool force) {
@@ -450,8 +496,75 @@ void Poller::loadOfficialGrid(qint64 now) {
 
 // ── live: OpenF1 ─────────────────────────────────────────────────────────────
 
+namespace {
+// The session clock counts down from its own timestamp: move that by the delay too, or the
+// countdown would run that many seconds ahead of what the broadcast shows.
+QJsonObject shiftClock(QJsonObject changes, int delay) {
+    const QJsonValue cv = changes.value(QStringLiteral("clock"));
+    if (delay <= 0 || !cv.isObject()) return changes;
+    QJsonObject clock = cv.toObject();
+    if (!clock.value(QStringLiteral("at")).isDouble()) return changes;
+    clock[QStringLiteral("at")] = clock.value(QStringLiteral("at")).toDouble() + delay;
+    changes[QStringLiteral("clock")] = clock;
+    return changes;
+}
+}  // namespace
+
 void Poller::publishLive(const QJsonObject& changes) {
-    m_store->set(QStringLiteral("live"), merged(m_store->get(QStringLiteral("live")), changes), false);
+    // Optional delay so the timing lines up with a TV or streaming broadcast that runs behind the
+    // live feed. Every update goes into a history of the last MAX_LIVE_DELAY_S seconds and is shown
+    // live_delay_s after it arrived, so the delay can also be raised later and the view rolls back.
+    // Errors are shown at once.
+    if (py::truthy(changes.value(QStringLiteral("error")))) {
+        m_store->set(QStringLiteral("live"), merged(m_store->get(QStringLiteral("live")), changes), false);
+        return;
+    }
+    const double m = mono();
+    if (!m_liveHist.empty() && m - m_liveHist.back().first < 1.0) {
+        // Updates less than a second apart share one entry: keeps the history small.
+        const bool shown = m_liveShown == m_liveHist.size();
+        m_liveHist.back().second = merged(m_liveHist.back().second, changes);
+        if (shown) applyLive(changes);
+        return;
+    }
+    m_liveHist.emplace_back(m, changes);
+    releaseDelayed();
+}
+
+void Poller::setLiveDelay(int seconds) {
+    // From the Live tab: takes effect at once. Rebuild the view from the history, so a longer
+    // delay rolls back to what the feed said that many seconds ago.
+    m_settings->live_delay_s = std::clamp(seconds, 0, MAX_LIVE_DELAY_S);
+    const double cutoff = mono() - m_settings->live_delay_s;
+    QJsonObject state = m_liveBase;
+    m_liveShown = 0;
+    while (m_liveShown < m_liveHist.size() && m_liveHist[m_liveShown].first <= cutoff)
+        state = merged(state, m_liveHist[m_liveShown++].second);
+    QJsonObject live = merged(DataStore::empty(QStringLiteral("live")), shiftClock(state, m_settings->live_delay_s));
+    live[QStringLiteral("error")] = m_store->get(QStringLiteral("live")).value(QStringLiteral("error"));
+    m_store->set(QStringLiteral("live"), live, false);
+    releaseDelayed();
+}
+
+void Poller::releaseDelayed() {
+    m_delayTimer.stop();
+    const double m = mono();
+    const int delay = m_settings->live_delay_s;
+    while (m_liveShown < m_liveHist.size() && m_liveHist[m_liveShown].first + delay <= m)
+        applyLive(m_liveHist[m_liveShown++].second);
+    // Entries older than the longest delay are always shown: fold them into the base.
+    while (m_liveShown > 0 && m_liveHist.front().first < m - MAX_LIVE_DELAY_S - 5) {
+        m_liveBase = merged(m_liveBase, m_liveHist.front().second);
+        m_liveHist.pop_front();
+        --m_liveShown;
+    }
+    if (m_liveShown < m_liveHist.size())
+        m_delayTimer.start(std::max(1, static_cast<int>(std::ceil((m_liveHist[m_liveShown].first + delay - m) * 1000))));
+}
+
+void Poller::applyLive(const QJsonObject& changes) {
+    m_store->set(QStringLiteral("live"),
+                 merged(m_store->get(QStringLiteral("live")), shiftClock(changes, m_settings->live_delay_s)), false);
 }
 
 void Poller::liveFailure(int status) {
@@ -517,6 +630,7 @@ void Poller::composeOpenf1() {
     // their answers arrived in.
     if (!m_ofPositions) return;
     auto [rows, newest] = parsers::parseOpenf1Positions(*m_ofPositions, m_driversMap.value_or(parsers::Drivers()));
+    m_ofLatest = newest;
     if (m_ofIntervals) parsers::applyOpenf1Intervals(rows, *m_ofIntervals);
     publishLive({{QStringLiteral("rows"), rows}, {QStringLiteral("latest_sec"), newest},
                  {QStringLiteral("error"), QString()}, {QStringLiteral("source"), QStringLiteral("openf1")}});
@@ -545,7 +659,9 @@ void Poller::pollOpenf1() {
                 composeOpenf1();
             },
             fail, true, true);
-        const qint64 newest = m_store->get(QStringLiteral("live")).value(QStringLiteral("latest_sec")).toInteger();
+        // Undelayed: the store may still show data live_delay_s seconds old.
+        const qint64 newest = m_ofLatest ? m_ofLatest
+                                         : m_store->get(QStringLiteral("live")).value(QStringLiteral("latest_sec")).toInteger();
         if (newest) {
             // Only the last minute: a whole race of intervals is several MB.
             const QString since = QDateTime::fromSecsSinceEpoch(newest - 60, QTimeZone::UTC).toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss"));
@@ -694,6 +810,219 @@ void Poller::loadLastSession() {
 }
 
 // ── every session of a weekend (session pills in Live and Last) ───────────────
+
+QString Poller::pickStoreKey(const QString& what, const QString& season) {
+    return what == u"season_races" ? QStringLiteral("season_races_") + season : what;
+}
+
+void Poller::wantRound(const QString& what, const QString& season, const QString& round) {
+    if (!m_settings->load_older_rounds) return;   // Settings › General › Data
+    static const QMap<QString, QString> paths{{QStringLiteral("pick_drivers"), QStringLiteral("driverStandings")},
+                                              {QStringLiteral("pick_constructors"), QStringLiteral("constructorStandings")},
+                                              {QStringLiteral("pick_results"), QStringLiteral("results")},
+                                              {QStringLiteral("pick_qualifying"), QStringLiteral("qualifying")},
+                                              {QStringLiteral("pick_sprint"), QStringLiteral("sprint")}};
+    if (what == u"pick_weekend") {
+        wantWeekend(season, round);
+        return;
+    }
+    const bool races = what == u"season_races";
+    if (!Archive::validSeason(season) || (!races && (!paths.contains(what) || !Archive::validRound(round)))) return;
+    const QString storeKey = pickStoreKey(what, season);
+    const QString key = races ? season : season + u'-' + round;
+    const QJsonObject have = m_store->get(storeKey);
+    if (have.value(QStringLiteral("pick_key")).toString() == key &&
+        !(have.value(QStringLiteral("failed")).toBool() && mono() - have.value(QStringLiteral("failed_at")).toDouble() >= PICK_RETRY_S))
+        return;   // already here (or failed less than a minute ago)
+    m_wantRound[storeKey] = {season, round};
+    auto show = [this, storeKey, key](QJsonObject parsed, bool ok) {
+        parsed.insert(QStringLiteral("loaded"), true);
+        parsed.insert(QStringLiteral("failed"), !ok);
+        parsed.insert(QStringLiteral("pick_key"), key);
+        if (!ok) parsed.insert(QStringLiteral("failed_at"), mono());
+        m_store->set(storeKey, parsed, false);
+    };
+    // Finished rounds are kept on this PC: no request at all when the archive has it.
+    const QString kind = what.mid(5);   // "pick_drivers" -> "drivers"
+    if (const auto saved = races ? m_archive.races(season) : m_archive.get(season, round, kind)) {
+        show(*saved, true);
+        return;
+    }
+    if (busy.contains(storeKey)) return;   // the answer in flight asks again for the latest pick
+    const QString url = races ? JOLPICA + season + QStringLiteral(".json?limit=40")
+                              : JOLPICA + QStringLiteral("%1/%2/%3.json").arg(season, round, paths.value(what));
+    auto parse = [what](const QJsonValue& d) -> QJsonObject {
+        if (what == u"pick_drivers") return parsers::parseDriverStandings(d);
+        if (what == u"pick_constructors") return parsers::parseConstructorStandings(d);
+        if (what == u"pick_results") return parsers::parseResults(d);
+        if (what == u"pick_qualifying") return parsers::parseQualifying(d);
+        if (what == u"pick_sprint") return parsers::parseResults(d, "SprintResults");
+        return parsers::parseSeasonRaces(d);
+    };
+    auto finish = [this, what, storeKey, key, season, round, races, kind, show](QJsonObject parsed, bool ok) {
+        show(parsed, ok);
+        if (ok) {
+            // A finished season's calendar no longer changes; the current one can (cancellations).
+            const QString latest = m_store->get(QStringLiteral("results")).value(QStringLiteral("season")).toString();
+            if (races && !latest.isEmpty() && season.toInt() < latest.toInt()) m_archive.putRaces(season, parsed);
+            else if (!races) m_archive.put(season, round, kind, parsed);
+        }
+        const auto [s, r] = m_wantRound.value(storeKey);
+        if ((races ? s : s + u'-' + r) != key) wantRound(what, s, r);   // picked again meanwhile
+        else if (!ok)   // try again in a minute while that round is still the one picked
+            QTimer::singleShot(static_cast<int>(PICK_RETRY_S * 1000), this, [this, what, storeKey, s, r] {
+                const auto [s2, r2] = m_wantRound.value(storeKey);
+                if (s2 == s && r2 == r) wantRound(what, s, r);
+            });
+    };
+    get(storeKey, url, [parse, finish](const QJsonValue& d) { finish(parse(d), true); },
+        [finish](const QString&, int status) {
+            finish({{QStringLiteral("rows"), QJsonArray()},
+                    {QStringLiteral("error_status"), status},
+                    {QStringLiteral("error_source"), QStringLiteral("Jolpica")}},
+                   false);
+        });
+}
+
+void Poller::wantWeekend(const QString& season, const QString& round) {
+    // A picked round's OpenF1 weekend (every session's classification, practice included), one
+    // request per step like loadWeekendStep. Kept in the archive once complete.
+    if (!Archive::validSeason(season) || !Archive::validRound(round)) return;
+    const QString name = QStringLiteral("pick_weekend"), key = season + u'-' + round;
+    QJsonObject w = m_store->get(name);
+    if (w.value(QStringLiteral("pick_key")).toString() != key) {
+        if (const auto saved = m_archive.get(season, round, QStringLiteral("weekend"))) {
+            w = *saved;
+            w.insert(QStringLiteral("loaded"), true);
+            w.insert(QStringLiteral("pick_key"), key);
+            m_store->set(name, w, false);
+            return;
+        }
+        w = {{QStringLiteral("loaded"), false}, {QStringLiteral("pick_key"), key}};
+        m_store->set(name, w, false);
+    }
+    m_wantRound[name] = {season, round};
+    if (w.value(QStringLiteral("complete")).toBool() || busy.contains(name)) return;
+    if (w.value(QStringLiteral("failed")).toBool() && mono() - w.value(QStringLiteral("failed_at")).toDouble() < PICK_RETRY_S) return;
+    const qint64 now = nowSec();
+    // Free plan: OpenF1 answers nothing while a session runs; the Jolpica results still show.
+    if (const Race* race = m_store->race(); race && openf1Restricted(race->sessions, now)) return;
+
+    // Each answer stores the weekend so far and takes the next step while this round is still picked.
+    auto step = [this, name, key, season, round](QJsonObject next) {
+        next.insert(QStringLiteral("failed"), false);
+        next.remove(QStringLiteral("failed_at"));
+        if (m_store->get(name).value(QStringLiteral("pick_key")).toString() != key) return;   // picked away meanwhile
+        m_store->set(name, next, false);
+        if (next.value(QStringLiteral("complete")).toBool()) {
+            if (next.value(QStringLiteral("meeting_key")).toInteger()) m_archive.put(season, round, QStringLiteral("weekend"), next);
+            return;
+        }
+        QTimer::singleShot(0, this, [this, season, round] {
+            const auto [s, r] = m_wantRound.value(QStringLiteral("pick_weekend"));
+            wantWeekend(s, r);
+        });
+    };
+    auto fail = [this, name, key, season, round](const QString&, int status) {
+        QJsonObject now = m_store->get(name);
+        if (now.value(QStringLiteral("pick_key")).toString() != key) return;
+        now.insert(QStringLiteral("failed"), true);
+        now.insert(QStringLiteral("failed_at"), mono());
+        now.insert(QStringLiteral("error_status"), status);
+        now.insert(QStringLiteral("error_source"), QStringLiteral("OpenF1"));
+        m_store->set(name, now, false);
+        QTimer::singleShot(static_cast<int>(PICK_RETRY_S * 1000), this, [this, season, round] {
+            const auto [s, r] = m_wantRound.value(QStringLiteral("pick_weekend"));
+            if (s == season && r == round) wantWeekend(s, r);
+        });
+    };
+
+    if (!w.contains(QStringLiteral("meeting_key"))) {
+        // Which meeting is that round? Match the race start (Jolpica's calendar or result); without
+        // either, the round-th race of OpenF1's season.
+        qint64 raceTs = 0;
+        const QJsonObject cal = m_store->get(pickStoreKey(QStringLiteral("season_races"), season));
+        for (const QJsonValue& v : cal.value(QStringLiteral("rows")).toArray())
+            if (v.toObject().value(QStringLiteral("round")).toString() == round) raceTs = v.toObject().value(QStringLiteral("date_ts")).toInteger();
+        const QJsonObject res = m_store->get(QStringLiteral("pick_results"));
+        if (!raceTs && res.value(QStringLiteral("pick_key")).toString() == key) raceTs = res.value(QStringLiteral("date_ts")).toInteger();
+        get(name, OPENF1 + QStringLiteral("sessions?year=%1&session_name=Race").arg(season),
+            [w, raceTs, round, step](const QJsonValue& arr) mutable {
+                const QJsonArray list = parsers::parseOpenf1Sessions(arr);
+                std::optional<qint64> mk;
+                if (raceTs) {
+                    mk = weekend::meetingForRace(list, raceTs);
+                } else {
+                    QList<qint64> races;
+                    for (const QJsonValue& v : list)   // cancelled races have no round number at Jolpica
+                        if (weekend::sessionKind(v.toObject()) == u"race" && !v.toObject().value(QStringLiteral("cancelled")).toBool())
+                            races << v.toObject().value(QStringLiteral("meeting")).toInteger();
+                    if (round.toInt() <= races.size()) mk = races.at(round.toInt() - 1);
+                }
+                w.insert(QStringLiteral("meeting_key"), mk.value_or(0));
+                if (!mk) {   // OpenF1 does not have that weekend
+                    w.insert(QStringLiteral("loaded"), true);
+                    w.insert(QStringLiteral("complete"), true);
+                }
+                step(w);
+            },
+            fail);
+        return;
+    }
+    const qint64 mk = w.value(QStringLiteral("meeting_key")).toInteger();
+    if (!w.contains(QStringLiteral("sessions"))) {
+        get(name, OPENF1 + QStringLiteral("sessions?meeting_key=%1").arg(mk),
+            [w, step](const QJsonValue& arr) mutable {
+                const QJsonArray list = parsers::parseOpenf1Sessions(arr);
+                w.insert(QStringLiteral("sessions"), list);
+                if (!list.isEmpty()) w.insert(QStringLiteral("location"), list.first().toObject().value(QStringLiteral("location")));
+                w.insert(QStringLiteral("loaded"), true);
+                if (list.isEmpty()) w.insert(QStringLiteral("complete"), true);
+                step(w);
+            },
+            fail);
+        return;
+    }
+    const auto next = weekend::nextResultToFetch(w, now);
+    if (!next) {
+        w.insert(QStringLiteral("complete"), true);
+        step(w);
+        return;
+    }
+    if (w.value(QStringLiteral("drivers")).toObject().isEmpty()) {
+        get(name, OPENF1 + QStringLiteral("drivers?meeting_key=%1").arg(mk),
+            [w, step](const QJsonValue& arr) mutable {
+                QJsonObject drivers;
+                const auto map = parsers::parseOpenf1Drivers(arr);
+                for (auto it = map.cbegin(); it != map.cend(); ++it) drivers.insert(it.key(), it.value());
+                if (drivers.isEmpty()) drivers.insert(QStringLiteral("_none"), QJsonObject());   // asked; do not loop
+                w.insert(QStringLiteral("drivers"), drivers);
+                step(w);
+            },
+            fail);
+        return;
+    }
+    QString kind;
+    for (const QJsonValue& v : w.value(QStringLiteral("sessions")).toArray())
+        if (v.toObject().value(QStringLiteral("key")).toInteger() == *next) kind = v.toObject().value(QStringLiteral("kind")).toString();
+    auto record = [w, kind, next, now, step](const QJsonValue& arr) mutable {
+        parsers::Drivers drivers;
+        const QJsonObject d = w.value(QStringLiteral("drivers")).toObject();
+        for (auto it = d.begin(); it != d.end(); ++it)
+            if (it.key() != u"_none") drivers.insert(it.key(), it.value().toObject());
+        QJsonObject results = w.value(QStringLiteral("results")).toObject();
+        results.insert(QString::number(*next),
+                       QJsonObject{{QStringLiteral("rows"), parsers::parseOpenf1SessionResult(arr, drivers, kind)},
+                                   {QStringLiteral("fetched"), now}});
+        w.insert(QStringLiteral("results"), results);
+        step(w);
+    };
+    get(name, OPENF1 + QStringLiteral("session_result?session_key=%1").arg(*next), record,
+        [record, fail](const QString& why, int status) mutable {
+            if (status == 404) record(QJsonArray());   // no classification for that session
+            else fail(why, status);
+        });
+}
 
 void Poller::loadLastRaceExtras() {
     // Jolpica's qualifying and sprint classifications of the round the "results" key holds.

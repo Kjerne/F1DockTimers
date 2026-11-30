@@ -5,6 +5,7 @@
 #include "core/timeutil.h"
 #include "core/weekend.h"
 #include "services/poller.h"
+#include "ui/tabs/common.h"
 
 #include <QTemporaryDir>
 #include <QTimeZone>
@@ -449,6 +450,43 @@ private Q_SLOTS:
         QCOMPARE(r.http.calls.size(), 0);
     }
 
+    void pickedRoundLoadsItsOpenf1Weekend() {
+        // An older round picked in Last: practice and the rest from OpenF1, then kept on disk.
+        Rig r;
+        const qint64 race = nowSec() - 30 * 86400;
+        auto iso = [](qint64 ts) { return QDateTime::fromSecsSinceEpoch(ts, QTimeZone::UTC).toString(Qt::ISODate); };
+        r.store.set(QStringLiteral("season_races_2025"),
+                    {{"loaded", true}, {"pick_key", "2025"}, {"rows", QJsonArray{QJsonObject{{"round", "21"}, {"name", "Las Vegas Grand Prix"}, {"date_ts", race}}}}});
+        QJsonArray list;
+        const char* names[][2] = {{"Practice 1", "Practice"}, {"Qualifying", "Qualifying"}, {"Race", "Race"}};
+        for (int i = 0; i < 3; ++i) {
+            const qint64 start = race - (2 - i) * 24 * 3600;
+            list.append(QJsonObject{{"session_key", 901 + i}, {"meeting_key", 1270}, {"session_name", names[i][0]},
+                                    {"session_type", names[i][1]}, {"location", "Las Vegas"},
+                                    {"date_start", iso(start)}, {"date_end", iso(start + 3600)}});
+        }
+        r.http.route(QStringLiteral("session_name=Race"), arr({list.last()}));
+        r.http.route(QStringLiteral("sessions?meeting_key=1270"), list);
+        r.http.route(QStringLiteral("drivers?meeting_key=1270"), t::fx("openf1_drivers.json"));
+        r.http.route(QStringLiteral("session_result"), t::fx("openf1_result_race.json"));
+        r.make();
+        r.poller->wantRound(QStringLiteral("pick_weekend"), QStringLiteral("2025"), QStringLiteral("21"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.store.get(QStringLiteral("pick_weekend"))["complete"_L1].toBool(), 3000);
+        const QJsonObject w = r.store.get(QStringLiteral("pick_weekend"));
+        QCOMPARE(w["meeting_key"_L1].toInteger(), 1270);
+        QCOMPARE(w["sessions"_L1].toArray().size(), 3);
+        QCOMPARE(w["results"_L1].toObject().size(), 3);   // FP1 included
+        QCOMPARE(r.http.count(QStringLiteral("session_result")), 3);
+        QVERIFY(r.poller->archive().get(QStringLiteral("2025"), QStringLiteral("21"), QStringLiteral("weekend")));
+        // Picked again later (new start): from disk, no requests.
+        r.http.calls.clear();
+        DataStore store2(r.dir.filePath(QStringLiteral("c.json")), r.dir.filePath(QStringLiteral("c.json")));
+        Poller p2(&store2, &r.settings, &r.http, nullptr, noCreds);
+        p2.wantRound(QStringLiteral("pick_weekend"), QStringLiteral("2025"), QStringLiteral("21"));
+        QCOMPARE(r.http.calls.size(), 0);
+        QCOMPARE(store2.get(QStringLiteral("pick_weekend"))["results"_L1].toObject().size(), 3);
+    }
+
     void weekendDataSurvivesARestart() {
         QTemporaryDir dir;
         const QString file = dir.filePath(QStringLiteral("cache.json"));
@@ -509,6 +547,88 @@ private Q_SLOTS:
         qunsetenv("OPENF1_USERNAME");
         qunsetenv("OPENF1_PASSWORD");
         QVERIFY(!credentials::resolve(QString()));   // no username: never touches the store
+    }
+
+    void finishedRoundsComeFromTheArchive() {
+        Rig r;
+        r.http.route(QStringLiteral("2025/5/driverStandings"), t::fx("driver_standings.json"));
+        r.make();
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("5"));
+        QCOMPARE(r.http.count(QStringLiteral("driverStandings")), 1);
+        QVERIFY(r.poller->archive().get(QStringLiteral("2025"), QStringLiteral("5"), QStringLiteral("drivers")));
+        // A new start (fresh store and poller, same folder): no request, the archive answers.
+        DataStore store2(r.dir.filePath(QStringLiteral("c.json")), r.dir.filePath(QStringLiteral("c.json")));
+        Poller p2(&store2, &r.settings, &r.http, nullptr, noCreds);
+        p2.wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("5"));
+        QCOMPARE(r.http.count(QStringLiteral("driverStandings")), 1);
+        QVERIFY(!store2.get(QStringLiteral("pick_drivers"))["rows"_L1].toArray().isEmpty());
+        QCOMPARE(store2.get(QStringLiteral("pick_drivers"))["pick_key"_L1].toString(), QStringLiteral("2025-5"));
+        // Deleting the saved rounds (Settings › About) sends it to the network again.
+        Archive::clear(r.poller->archive().dir());
+        QVERIFY(!r.poller->archive().get(QStringLiteral("2025"), QStringLiteral("5"), QStringLiteral("drivers")));
+    }
+
+    void newSeasonWithoutRacesKeepsTheLastOne() {
+        // Jolpica's "current" moves to the new season before its first race: empty standings.
+        Rig r;
+        QJsonObject d = parsers::parseDriverStandings(t::fx("driver_standings.json"));
+        d["loaded"_L1] = true;
+        r.store.set(QStringLiteral("drivers"), d);
+        r.http.route(QStringLiteral("current/driverStandings"),
+                     QJsonObject{{"MRData", QJsonObject{{"StandingsTable", QJsonObject{{"season", "2027"}, {"StandingsLists", QJsonArray()}}}}}});
+        r.make();
+        r.poller->due[QStringLiteral("drivers")] = 0;
+        r.poller->update();
+        QCOMPARE(r.http.count(QStringLiteral("current/driverStandings")), 1);
+        const QJsonObject now = r.store.get(QStringLiteral("drivers"));
+        QCOMPARE(now["rows"_L1].toArray().size(), d["rows"_L1].toArray().size());   // still last season's
+        QCOMPARE(now["season"_L1].toString(), d["season"_L1].toString());
+        QVERIFY(!now["failed"_L1].toBool());
+    }
+
+    void pickedRoundLoadsOnceAndValidates() {
+        Rig r;
+        r.http.route(QStringLiteral("2025/5/driverStandings"), t::fx("driver_standings.json"));
+        r.http.route(QStringLiteral("2025.json"), t::fx("season.json"));
+        r.http.failRoute(QStringLiteral("2025/6/results"), 500);
+        r.make();
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("5"));
+        QJsonObject d = r.store.get(QStringLiteral("pick_drivers"));
+        QCOMPARE(d["pick_key"_L1].toString(), QStringLiteral("2025-5"));
+        QVERIFY(!d["rows"_L1].toArray().isEmpty());
+        QVERIFY(!d["failed"_L1].toBool());
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("5"));
+        QCOMPARE(r.http.count(QStringLiteral("driverStandings")), 1);   // already loaded
+        // Nothing odd reaches a URL.
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("20x5"), QStringLiteral("5"));
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("../x"));
+        r.poller->wantRound(QStringLiteral("bogus"), QStringLiteral("2025"), QStringLiteral("5"));
+        QCOMPARE(r.http.calls.size(), 1);
+        // Switched off in Settings: nothing is asked for.
+        r.settings.load_older_rounds = false;
+        r.poller->wantRound(QStringLiteral("pick_drivers"), QStringLiteral("2025"), QStringLiteral("7"));
+        QCOMPARE(r.http.calls.size(), 1);
+        r.settings.load_older_rounds = true;
+        r.poller->wantRound(QStringLiteral("season_races"), QStringLiteral("2025"));
+        const QJsonArray races = r.store.get(QStringLiteral("season_races_2025"))["rows"_L1].toArray();
+        QVERIFY(!races.isEmpty());
+        QCOMPARE(races[0]["round"_L1].toString(), QStringLiteral("1"));
+        QVERIFY(!races[0]["name"_L1].toString().isEmpty());
+        r.poller->wantRound(QStringLiteral("pick_results"), QStringLiteral("2025"), QStringLiteral("6"));
+        QVERIFY(r.store.get(QStringLiteral("pick_results"))["failed"_L1].toBool());
+        QCOMPARE(r.store.get(QStringLiteral("pick_results"))["error_status"_L1].toInt(), 500);
+        const QJsonObject jol = r.store.sources["Jolpica"_L1].toObject();   // Settings › About › Data sources
+        QCOMPARE(jol["status"_L1].toInt(), 500);
+        QVERIFY(jol["error_at"_L1].toDouble() >= jol["ok_at"_L1].toDouble());
+        QCOMPARE(jol["url"_L1].toString(), QStringLiteral("/ergast/f1/2025/6/results.json"));
+        QCOMPARE(ui::emptyMessage(r.store.get(QStringLiteral("pick_results")), QString()),
+                 QStringLiteral("Jolpica did not answer: server error 500 on their side. Retrying automatically."));
+        QCOMPARE(r.store.get(QStringLiteral("pick_results"))["pick_key"_L1].toString(), QStringLiteral("2025-6"));
+        r.poller->wantRound(QStringLiteral("pick_results"), QStringLiteral("2025"), QStringLiteral("6"));
+        QCOMPARE(r.http.count(QStringLiteral("2025/6/results")), 1);   // not hammered
+        r.poller->advanceClockForTests(PICK_RETRY_S + 1);
+        r.poller->wantRound(QStringLiteral("pick_results"), QStringLiteral("2025"), QStringLiteral("6"));
+        QCOMPARE(r.http.count(QStringLiteral("2025/6/results")), 2);   // a minute later it asks again
     }
 };
 

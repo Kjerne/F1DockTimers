@@ -73,6 +73,28 @@ private Q_SLOTS:
         QCOMPARE(rows[2]["state"_L1].toString(), QStringLiteral("out"));
         QCOMPARE(rows[2]["out_part"_L1].toInteger(), 1);
     }
+
+    void knockedOutPartFollowsThePlace() {
+        // 22 cars: 16 start Q2, 10 start Q3. #12 went out in Q2 without setting a Q2 time.
+        FeedState st;
+        auto q1 = [](const char* t) { return QJsonArray{QJsonObject{{"Value", t}}}; };
+        const QJsonObject snapshot{
+            {"type", 3},
+            {"result",
+             QJsonObject{{"SessionInfo", QJsonObject{{"Type", "Qualifying"}, {"Name", "Qualifying"}}},
+                         {"TimingData",
+                          QJsonObject{{"SessionPart", 3},
+                                      {"NoEntries", QJsonArray{22, 16, 10}},
+                                      {"Lines", QJsonObject{{"1", QJsonObject{{"Line", 1}, {"BestLapTimes", QJsonArray{QJsonObject{{"Value", "1:30.000"}}, QJsonObject{{"Value", "1:29.500"}}, QJsonObject{{"Value", "1:29.000"}}}}}},
+                                                            {"12", QJsonObject{{"Line", 12}, {"KnockedOut", true}, {"BestLapTimes", q1("1:30.400")}}},
+                                                            {"18", QJsonObject{{"Line", 18}, {"KnockedOut", true}, {"BestLapTimes", q1("1:31.000")}}}}}}}}}};
+        QVERIFY(st.handleLine(QStringLiteral("data:") + frame(snapshot), 10));
+        const QJsonArray rows = (*st.view(10))["rows"_L1].toArray();
+        QCOMPARE(rows[1]["code"_L1].toString(), QStringLiteral("#12"));
+        QCOMPARE(rows[1]["state"_L1].toString(), QStringLiteral("out"));
+        QCOMPARE(rows[1]["out_part"_L1].toInteger(), 2);   // by its last lap time it would say Q1
+        QCOMPARE(rows[2]["out_part"_L1].toInteger(), 1);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestFeed)

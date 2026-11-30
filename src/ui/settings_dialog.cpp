@@ -6,9 +6,11 @@
 #include "../core/timeutil.h"
 #include "../core/weather.h"
 #include "../paths.h"
+#include "../services/archive.h"
 #include "../services/poller.h"
 #include "../services/wintrust.h"
 #include "version.h"
+#include "tabs/common.h"
 #include "widgets.h"
 
 #include <QAbstractItemView>
@@ -20,7 +22,9 @@
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
+#include <QLocale>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -36,6 +40,10 @@
 #include <QWheelEvent>
 
 namespace f1::ui {
+
+namespace {
+constexpr int BUTTON_GAP = 8;   // between buttons side by side
+}  // namespace
 
 namespace {
 
@@ -281,6 +289,13 @@ const QMap<QString, QString>& settingsTips() {
             "OpenF1 Sponsor: official live data during sessions; needs a paid OpenF1 account.")},
         {QStringLiteral("user"), tr("Your OpenF1 account e-mail (Sponsor plan only).")},
         {QStringLiteral("pw"), tr("Stored in Windows Credential Manager, never in files or logs.")},
+        {QStringLiteral("live_delay"),
+         tr("Holds live timing back by this many seconds so it matches the broadcast you are watching (TV and streams "
+            "usually run 10–60 s behind). Covers the order, gaps, flags, race control and the session clock.\nTip: note "
+            "when a car crosses the line on screen and in the Live tab, and enter the difference. 0 = no delay.")},
+        {QStringLiteral("older_rounds"),
+         tr("Shows the round picker in Drivers, Constructors and Last and downloads the rounds you pick (Jolpica and "
+            "OpenF1). Off: only the latest round, and no requests for older ones.")},
         {QStringLiteral("debug"), tr("Show Grid and Live outside race weekends using the last session's data. For testing.")},
     };
     return tips;
@@ -483,6 +498,7 @@ QWidget* SettingsForm::general() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
     });
     auto* row = new QHBoxLayout();
+    row->setSpacing(BUTTON_GAP);
     row->addWidget(lang, 1);
     row->addWidget(langFolder);
     f->addRow(T(QStringLiteral("Language")), row);
@@ -497,7 +513,9 @@ QWidget* SettingsForm::general() {
         reg(name, sp);
         f->addRow(name == u"sched_h" ? T(QStringLiteral("Schedule refresh")) : T(QStringLiteral("Standings refresh")), sp);
     }
+    f->addRow(check(QStringLiteral("older_rounds"), T(QStringLiteral("Load older rounds (round picker)")), s.load_older_rounds));
     row = new QHBoxLayout();
+    row->setSpacing(BUTTON_GAP);
     auto* b1 = new QPushButton(T(QStringLiteral("Refresh data now")));
     connect(b1, &QPushButton::clicked, this, &SettingsForm::refreshRequested);
     auto* b2 = new QPushButton(T(QStringLiteral("Clear cache")));
@@ -520,6 +538,7 @@ QWidget* SettingsForm::general() {
     } else {
         f->addRow(autoUpdate);
         row = new QHBoxLayout();
+        row->setSpacing(BUTTON_GAP);
         auto* b5 = new QPushButton(T(QStringLiteral("Check for updates (you have {version})"), {{"version", QStringLiteral(F1_VERSION)}}));
         connect(b5, &QPushButton::clicked, this, &SettingsForm::checkUpdatesRequested);
         row->addWidget(b5);
@@ -527,6 +546,7 @@ QWidget* SettingsForm::general() {
         f->addRow(row);
     }
     row = new QHBoxLayout();
+    row->setSpacing(BUTTON_GAP);
     section(f, T(QStringLiteral("Backup")));
     auto* b3 = new QPushButton(T(QStringLiteral("Export settings…")));
     b3->setToolTip(T(QStringLiteral("Save all settings to a .json file (no passwords)")));
@@ -565,6 +585,7 @@ QWidget* SettingsForm::appearance() {
         markDirty();
     });
     auto* row = new QHBoxLayout();
+    row->setSpacing(BUTTON_GAP);
     row->addWidget(accentBtn);
     row->addWidget(reset);
     row->addStretch(1);
@@ -666,6 +687,7 @@ QWidget* SettingsForm::taskbar() {
                      hmode);
     auto* height = spin("p_height", 16, 80, T(QStringLiteral(" px")), s.pill_height > 0 ? s.pill_height : 28);
     auto* row = new QHBoxLayout();
+    row->setSpacing(BUTTON_GAP);
     row->addWidget(hm);
     row->addWidget(height);
     f->addRow(T(QStringLiteral("Height")), row);
@@ -948,10 +970,45 @@ QWidget* SettingsForm::live() {
     };
     connect(liveMode, &QComboBox::currentIndexChanged, this, modeChanged);
     modeChanged();
+    section(f, T(QStringLiteral("Match your stream")));
+    auto* delay = new QSpinBox();
+    delay->setRange(0, MAX_LIVE_DELAY_S);
+    delay->setSingleStep(5);
+    delay->setSuffix(T(QStringLiteral(" s")));
+    delay->setSpecialValueText(T(QStringLiteral("Off")));
+    delay->setValue(s.live_delay_s);
+    reg(QStringLiteral("live_delay"), delay);
+    f->addRow(T(QStringLiteral("Live delay")), delay);
+    f->addRow(hintLabel(T(QStringLiteral("Delays live timing to line up with the TV or stream you are watching."))));
     section(f, T(QStringLiteral("Troubleshooting")));
     f->addRow(check(QStringLiteral("debug"), T(QStringLiteral("Debug: force Grid and Live tabs")), s.debug_force_tabs));
     return w;
 }
+
+namespace {
+// What the app keeps in its cache folder, in bytes.
+struct Usage {
+    qint64 cache = 0, archive = 0, logs = 0, other = 0;
+    qint64 total() const { return cache + archive + logs + other; }
+};
+
+Usage storageUsage() {
+    Usage u;
+    const QString root = paths::cacheDir(), archive = QDir::cleanPath(paths::archiveDir());
+    QDirIterator it(root, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QFileInfo fi(it.next());
+        const QString name = fi.fileName();
+        if (QDir::cleanPath(fi.absolutePath()) == archive) u.archive += fi.size();
+        else if (name == u"cache.json") u.cache += fi.size();
+        else if (name.startsWith(u"f1") && name.contains(u".log")) u.logs += fi.size();
+        else u.other += fi.size();
+    }
+    return u;
+}
+
+QString sizeText(qint64 bytes) { return QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat); }
+}  // namespace
 
 QWidget* SettingsForm::about() {
     auto* w = new QWidget();
@@ -967,6 +1024,75 @@ QWidget* SettingsForm::about() {
     lab->setTextFormat(Qt::RichText);
     lab->setOpenExternalLinks(true);
     v->addWidget(lab);
+
+    // Data on this PC: how much the cache folder holds, and the saved rounds.
+    auto* form = new QFormLayout();
+    section(form, T(QStringLiteral("Data on this PC")));
+    auto* cacheL = new QLabel(), *archiveL = new QLabel(), *logsL = new QLabel(), *totalL = new QLabel();
+    auto refresh = [cacheL, archiveL, logsL, totalL] {
+        const Usage u = storageUsage();
+        cacheL->setText(sizeText(u.cache));
+        archiveL->setText(sizeText(u.archive));
+        logsL->setText(sizeText(u.logs));
+        totalL->setText(QStringLiteral("<b>%1</b>").arg(sizeText(u.total())));
+    };
+    refresh();
+    archiveL->setToolTip(T(QStringLiteral("Finished rounds (standings, race, qualifying, sprint) kept so they open without "
+                                          "downloading again, also after the season is over.")));
+    form->addRow(T(QStringLiteral("Latest data")), cacheL);
+    form->addRow(T(QStringLiteral("Saved rounds")), archiveL);
+    form->addRow(T(QStringLiteral("Logs")), logsL);
+    form->addRow(T(QStringLiteral("Total")), totalL);
+    auto* buttons = new QHBoxLayout();
+    buttons->setSpacing(BUTTON_GAP);
+    auto* open = new QPushButton(T(QStringLiteral("Open data folder")));
+    connect(open, &QPushButton::clicked, this, [] { QDesktopServices::openUrl(QUrl::fromLocalFile(paths::cacheDir())); });
+    auto* clear = new QPushButton(T(QStringLiteral("Delete saved rounds")));
+    clear->setToolTip(T(QStringLiteral("They download again when you pick them.")));
+    connect(clear, &QPushButton::clicked, this, [this, refresh] {
+        Hold hold(this);
+        if (QMessageBox::question(this, T(QStringLiteral("Delete saved rounds")),
+                                  T(QStringLiteral("Delete the saved rounds from this PC? They download again when you pick them.")))
+            != QMessageBox::Yes)
+            return;
+        Archive::clear(paths::archiveDir());
+        refresh();
+    });
+    buttons->addWidget(open);
+    buttons->addWidget(clear);
+    buttons->addStretch(1);
+    form->addRow(buttons);
+
+    // The last answer of each data source since the app started.
+    section(form, T(QStringLiteral("Data sources")));
+    const QJsonObject sources = m_store ? m_store->sources : QJsonObject();
+    const Zone zone = zoneFor(m_s->timezone);
+    const bool twelve = m_s->time_format == u"12h";
+    for (const char* n : {"Jolpica", "OpenF1", "F1 live timing", "Open-Meteo"}) {
+        const QString name = QString::fromLatin1(n);
+        const QJsonObject st = sources.value(name).toObject();
+        const qint64 okAt = static_cast<qint64>(st.value(QStringLiteral("ok_at")).toDouble());
+        const qint64 errAt = static_cast<qint64>(st.value(QStringLiteral("error_at")).toDouble());
+        QString text;
+        QString color = QStringLiteral("#8F8F9E");
+        if (!okAt && !errAt) {
+            text = T(QStringLiteral("not asked yet"));
+        } else if (errAt > okAt) {
+            text = T(QStringLiteral("{problem} · {when}"),
+                     {{"problem", ui::problemText(st.value(QStringLiteral("status")).toInt())}, {"when", fmtClockTime(errAt, zone, twelve)}});
+            if (okAt) text += T(QStringLiteral(" (last OK {when})"), {{"when", fmtClockTime(okAt, zone, twelve)}});
+            color = QStringLiteral("#E5484D");
+        } else {
+            text = T(QStringLiteral("OK · {when}"), {{"when", fmtClockTime(okAt, zone, twelve)}});
+            if (errAt) text += T(QStringLiteral(" (error {code} at {when})"),
+                                 {{"code", QString::number(st.value(QStringLiteral("status")).toInt())}, {"when", fmtClockTime(errAt, zone, twelve)}});
+            color = QStringLiteral("#46A758");
+        }
+        auto* l = new QLabel(QStringLiteral("<span style='color:%1'>●</span> %2").arg(color, text.toHtmlEscaped()));
+        if (errAt) l->setToolTip(st.value(QStringLiteral("url")).toString());
+        form->addRow(name, l);
+    }
+    v->addLayout(form);
     v->addStretch(1);
     return w;
 }
@@ -1073,6 +1199,7 @@ void SettingsForm::save() {
     const QString m = liveMode->currentData().toString();
     s.live_source = m == u"combo" ? QStringLiteral("f1_feed") : QStringLiteral("openf1");
     s.openf1_plan = m == u"sponsor" ? QStringLiteral("sponsor") : QStringLiteral("free");
+    s.live_delay_s = sp("live_delay");
     const QString u = user->text().trimmed();
     if (u != s.openf1_username && !s.openf1_username.isEmpty() && pw->text().isEmpty()) m_creds.remove(s.openf1_username);
     s.openf1_username = u;
@@ -1085,6 +1212,7 @@ void SettingsForm::save() {
         pw->clear();
     }
     s.debug_force_tabs = cb("debug");
+    s.load_older_rounds = cb("older_rounds");
     s.clamp();
     m_save();
     m_dirty = false;

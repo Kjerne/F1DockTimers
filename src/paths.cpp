@@ -56,4 +56,6 @@ QString builtinLangDir() { return QDir(QCoreApplication::applicationDirPath()).f
 
 QString userLangDir() { return QDir(configDir()).filePath(QStringLiteral("lang")); }
 
+QString archiveDir() { return QDir(cacheDir()).filePath(QStringLiteral("archive")); }
+
 }  // namespace f1::paths

@@ -55,6 +55,7 @@ private:
     void setClickThrough(bool on);
     void setOnTop(bool on);
     void setAutostart(bool on);
+    void openStartupSettings();
     void bringToFront(QWidget* w);
     void updateTray(qint64 now);
     void notify(const QString& title, const QString& message);

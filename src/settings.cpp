@@ -83,6 +83,7 @@ void Settings::clamp() {
     if (!oneOf(widget_double_click, {"refresh", "panel", "settings", "none"}))
         widget_double_click = QStringLiteral("refresh");
     notify_lead_min = clampv(notify_lead_min, 0, 120);
+    live_delay_s = clampv(live_delay_s, 0, MAX_LIVE_DELAY_S);
     taskbar_pill_offset = clampv(taskbar_pill_offset, -400, 1600);
     {   // custom weather timings: 5 min .. 24 h, sane even if hand-edited
         bool ok = weather_custom.size() >= 3;

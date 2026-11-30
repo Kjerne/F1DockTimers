@@ -203,6 +203,52 @@ private Q_SLOTS:
         poller.settingsChanged();
         QVERIFY(!poller.stream()->running());
     }
+
+    void liveDelayHoldsUpdatesAndShiftsTheClock() {
+        FakeSignalR srv;
+        QTemporaryDir dir;
+        DataStore store(dir.filePath(QStringLiteral("c.json")), QString());
+        store.setRace(t::nextRace());
+        Settings settings;
+        settings.live_source = QStringLiteral("f1_feed");
+        settings.debug_force_tabs = true;
+        settings.live_delay_s = 2;
+        StreamHttp http;
+        Poller poller(&store, &settings, &http);
+        poller.streamBase = srv.base();
+        poller.update();
+        QTRY_VERIFY_WITH_TIMEOUT(srv.stream, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(srv.posts.size(), 2, 5000);
+        QJsonObject snap = snapshot();
+        QJsonObject result = snap["result"_L1].toObject();
+        result["ExtrapolatedClock"_L1] = QJsonObject{{"Utc", "2026-06-01T12:00:00Z"}, {"Remaining", "01:00:00"}, {"Extrapolating", true}};
+        snap["result"_L1] = result;
+        srv.push(snap);
+        QTRY_VERIFY_WITH_TIMEOUT(poller.stream()->state.view(nowSec()).has_value(), 5000);
+        QTest::qWait(900);   // received and coalesced, but still held back
+        QVERIFY(store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty(), 5000);
+        const QJsonObject clock = store.get(QStringLiteral("live"))["clock"_L1].toObject();
+        const double utc = QDateTime::fromString(QStringLiteral("2026-06-01T12:00:00Z"), Qt::ISODate).toSecsSinceEpoch();
+        QCOMPARE(clock["at"_L1].toDouble(), utc + 2);   // countdown runs 2 s behind, with the picture
+        QCOMPARE(clock["remaining"_L1].toDouble(), 3600.0);
+        // The Live tab buttons change the delay at once. A longer one rolls the view back: the
+        // snapshot arrived only seconds ago, so 60 s back there was nothing yet.
+        poller.setLiveDelay(60);
+        QCOMPARE(settings.live_delay_s, 60);
+        QVERIFY(store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty());
+        poller.setLiveDelay(0);   // and a shorter one brings it back, clock unshifted
+        QVERIFY(!store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty());
+        QCOMPARE(store.get(QStringLiteral("live"))["clock"_L1]["at"_L1].toDouble(), utc);
+        poller.setLiveDelay(1);
+        QVERIFY(!store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty());
+        QCOMPARE(store.get(QStringLiteral("live"))["clock"_L1]["at"_L1].toDouble(), utc + 1);
+        poller.setLiveDelay(9999);
+        QCOMPARE(settings.live_delay_s, MAX_LIVE_DELAY_S);
+        // Changing settings drops what is still waiting.
+        poller.settingsChanged();
+        QVERIFY(store.get(QStringLiteral("live"))["rows"_L1].toArray().isEmpty());
+    }
 };
 
 QTEST_GUILESS_MAIN(TestStream)

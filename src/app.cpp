@@ -58,6 +58,13 @@ App::App(QObject* parent) : QObject(parent) {
                         if (const auto link = safeLink(url)) QDesktopServices::openUrl(QUrl(*link));
                     }};
     m_ctx.saveSettings = [this] { saveSettings(); };
+    m_ctx.wantRound = [this](const QString& what, const QString& season, const QString& round) {
+        m_poller->wantRound(what, season, round);
+    };
+    m_ctx.setLiveDelay = [this](int seconds) {
+        m_poller->setLiveDelay(seconds);
+        saveSettings();
+    };
     m_popup = new ui::TrayPopup(&m_ctx, &m_settings);
     wirePanel(m_popup->panel);
 
@@ -276,6 +283,7 @@ void App::wirePanel(ui::F1Panel* panel) {
         }
     });
     connect(panel, &ui::F1Panel::updateClicked, this, &App::promptUpdate);
+    connect(panel, &ui::F1Panel::quitRequested, this, &App::quit, Qt::QueuedConnection);
     panel->setUpdate(m_updateVersion);
 }
 
@@ -326,7 +334,12 @@ void App::applySettings() {
         m_widget = nullptr;
     }
     if (m_settings.widget_enabled) showWidget(true);
-    if (autostart::isEnabled() != m_settings.start_with_windows) autostart::setEnabled(m_settings.start_with_windows);
+    if (wintrust::isPackaged()) {
+        if (m_settings.start_with_windows) openStartupSettings();
+        m_settings.start_with_windows = false;
+    } else if (autostart::isEnabled() != m_settings.start_with_windows) {
+        autostart::setEnabled(m_settings.start_with_windows);
+    }
     m_poller->settingsChanged();
     if (m_settings.taskbar_pill != (m_pill != nullptr)) showPill(m_settings.taskbar_pill);
     else if (m_pill) m_pill->restyle();
@@ -395,7 +408,18 @@ void App::setOnTop(bool on) {
     syncMenu();
 }
 
+// The Store copy starts through its package's StartupTask, which only Windows' Startup page switches.
+void App::openStartupSettings() {
+    QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:startupapps")));
+}
+
 void App::setAutostart(bool on) {
+    if (wintrust::isPackaged()) {
+        if (on) openStartupSettings();
+        m_settings.start_with_windows = false;
+        syncMenu();
+        return;
+    }
     autostart::setEnabled(on);
     m_settings.start_with_windows = autostart::isEnabled();
     saveSettings();

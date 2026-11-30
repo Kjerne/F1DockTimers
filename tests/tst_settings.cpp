@@ -16,7 +16,9 @@ private Q_SLOTS:
         QVERIFY(s.taskbar_pill);
         QCOMPARE(s.pill_top, QStringLiteral("{round} · {race} · {session}"));
         QCOMPARE(s.weather_custom, (QJsonArray{15, 60, 180}));
-        QCOMPARE(s.toJson().size(), 71);   // every field of the Python dataclass
+        QCOMPARE(s.toJson().size(), 73);   // every field of the Python dataclass, plus live_delay_s, load_older_rounds
+        QVERIFY(s.load_older_rounds);
+        QCOMPARE(s.live_delay_s, 0);
     }
     void typeChecksAndClamping() {
         const QJsonObject raw{{"time_format", "13h"},        {"taskbar_pill", 1},          // int is not a bool
@@ -36,6 +38,8 @@ private Q_SLOTS:
         QCOMPARE(s.weather_custom, (QJsonArray{5, 1440, 30}));
         QCOMPARE(s.pill_top.size(), 120);
         QCOMPARE(s.session_offsets["quali"_L1].toInt(), 15);
+        QCOMPARE(Settings::fromJson({{"live_delay_s", 9999}}).live_delay_s, MAX_LIVE_DELAY_S);
+        QCOMPARE(Settings::fromJson({{"live_delay_s", -5}}).live_delay_s, 0);
     }
     void roundTrip() {
         QTemporaryDir dir;

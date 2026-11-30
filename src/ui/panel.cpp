@@ -10,8 +10,10 @@
 
 #include <QDateTime>
 #include <QKeyEvent>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QVBoxLayout>
 
@@ -47,8 +49,11 @@ bool relevant(const QString& view, const QString& key) {
     if (view == u"weather") return key == u"weather" || key == u"race" || key == u"live" || key == u"measured_weather";
     if (view == u"grid") return key == u"grid" || key == u"grid_official" || key == u"race";
     if (view == u"live") return key == u"live" || key == u"race";
-    if (view == u"results") return key == u"results";
-    return key == view;
+    if (key.startsWith(u"season_races")) return view == u"results" || view == u"drivers" || view == u"constructors";
+    if (view == u"results")
+        return key == u"results" || key == u"pick_results" || key == u"pick_qualifying" || key == u"pick_sprint" ||
+               key == u"pick_weekend";
+    return key == view || key == QStringLiteral("pick_") + view;
 }
 }  // namespace
 
@@ -87,6 +92,12 @@ void F1Panel::buildChrome() {
         m_gearBtn = new IconButton(GEAR_SVG, t, T(QStringLiteral("Settings (Ctrl+,)")), 14);
         connect(m_gearBtn, &IconButton::clicked, this, &F1Panel::toggleSettings);
         header->addWidget(m_gearBtn);
+        auto* minBtn = new IconButton(MINIMIZE_SVG, t, T(QStringLiteral("Minimize to the tray (Esc)")), 14);
+        connect(minBtn, &IconButton::clicked, this, &F1Panel::closeRequested);
+        header->addWidget(minBtn);
+        auto* closeBtn = new IconButton(CLOSE_SVG, t, T(QStringLiteral("Close F1DockTimers")), 14);
+        connect(closeBtn, &IconButton::clicked, this, &F1Panel::askClose);
+        header->addWidget(closeBtn);
     }
     root->addLayout(header);
     root->addWidget(new Divider(t));
@@ -360,6 +371,24 @@ Tab* F1Panel::makeTab(const QString& v) {
     if (v == u"drivers") return new DriversTab(m_ctx);
     if (v == u"constructors") return new ConstructorsTab(m_ctx);
     return new PendingTab(m_ctx, v);
+}
+
+void F1Panel::askClose() {
+    // Exit the app (tray icon, countdowns and notifications too), or only hide the panel.
+    QWidget* win = window();
+    win->setProperty("f1_hold", win->property("f1_hold").toInt() + 1);   // the popup stays while asking
+    QMessageBox box(QMessageBox::Question, T(QStringLiteral("Close F1DockTimers")),
+                    T(QStringLiteral("Close F1DockTimers? The tray icon, taskbar countdown and notifications stop too.")),
+                    QMessageBox::NoButton, this);
+    QPushButton* yes = box.addButton(T(QStringLiteral("Yes")), QMessageBox::YesRole);
+    QPushButton* minimize = box.addButton(T(QStringLiteral("Minimize only")), QMessageBox::ActionRole);
+    QPushButton* no = box.addButton(T(QStringLiteral("No")), QMessageBox::NoRole);
+    box.setDefaultButton(minimize);
+    box.setEscapeButton(no);
+    box.exec();
+    win->setProperty("f1_hold", std::max(0, win->property("f1_hold").toInt() - 1));
+    if (box.clickedButton() == yes) Q_EMIT quitRequested();
+    else if (box.clickedButton() == minimize) Q_EMIT closeRequested();
 }
 
 void F1Panel::reveal() {

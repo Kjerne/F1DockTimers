@@ -25,6 +25,7 @@ target_link_libraries(f1core PUBLIC Qt6::Core)
 add_library(f1services STATIC
     paths.cpp paths.h
     services/store.cpp services/store.h
+    services/archive.cpp services/archive.h
     services/ratelimit.h
     services/httpapi.h
     services/http.cpp services/http.h

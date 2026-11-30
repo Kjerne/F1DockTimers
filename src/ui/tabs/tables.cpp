@@ -76,29 +76,45 @@ GridTab::GridTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
 }
 
 ResultsTab::ResultsTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
-    const QJsonObject res = ctx->store->get(QStringLiteral("results"));
+    const RoundPick pick = roundPicker();
+    const QJsonObject res = pickedData(QStringLiteral("results"), QStringLiteral("pick_results"), pick);
     const QJsonArray rows = res.value(QStringLiteral("rows")).toArray();
-    if (rows.isEmpty()) {
+    // A picked round also gets its OpenF1 weekend: practice, and everything else when Jolpica fails.
+    QJsonObject pickedMeeting;
+    if (!pick.isEmpty()) {
+        ctx->wantRound(QStringLiteral("pick_weekend"), pick.season, pick.round);
+        const QJsonObject w = ctx->store->get(QStringLiteral("pick_weekend"));
+        if (s(w, "pick_key") == pick.season + u'-' + pick.round) pickedMeeting = w;
+    }
+    const bool ofSessions = !pickedMeeting.value(QStringLiteral("sessions")).toArray().isEmpty();
+    if (rows.isEmpty() && !ofSessions) {
         hint(emptyMessage(res, T(QStringLiteral("No results yet"))));
         finish();
         return;
     }
-    header(T(QStringLiteral("LAST RACE · {upper}"), {{"upper", s(res, "race_name").toUpper()}}));
+    QString raceName = s(res, "race_name");
+    if (raceName.isEmpty())
+        for (const QJsonValue& v : seasonRaces(pick.season.toInt()))
+            if (s(v.toObject(), "round") == pick.round) raceName = s(v.toObject(), "name");
+    if (raceName.isEmpty()) raceName = s(pickedMeeting, "location");
+    header(pick.isEmpty() ? T(QStringLiteral("LAST RACE · {upper}"), {{"upper", raceName.toUpper()}}) : raceName.toUpper());
+    if (rows.isEmpty()) hint(emptyMessage(res, QString()) + u' ' + T(QStringLiteral("Showing OpenF1's classifications.")), t.muted);
     QStringList bits;
     if (const qint64 d = py::toInt(res.value(QStringLiteral("date_ts"))).value_or(0)) bits << fmtDate(d, ctx->zone());
     if (!s(res, "circuit").isEmpty()) bits << s(res, "circuit");
     if (!bits.isEmpty()) hint(bits.join(QStringLiteral(" · ")));
 
     // The weekend's sessions: OpenF1's list when it is loaded, else what Jolpica has.
-    const QString round = s(res, "season") + u'-' + s(res, "round");
+    const QString round = pick.isEmpty() ? s(res, "season") + u'-' + s(res, "round") : pick.season + u'-' + pick.round;
     auto sameRound = [&](const QJsonObject& o) { return s(o, "season") + u'-' + s(o, "round") == round; };
-    const QJsonObject quali = ctx->store->get(QStringLiteral("last_qualifying"));
-    const QJsonObject sprint = ctx->store->get(QStringLiteral("last_sprint"));
+    const QJsonObject quali = pickedData(QStringLiteral("last_qualifying"), QStringLiteral("pick_qualifying"), pick);
+    const QJsonObject sprint = pickedData(QStringLiteral("last_sprint"), QStringLiteral("pick_sprint"), pick);
     const bool haveQuali = sameRound(quali) && !quali.value(QStringLiteral("rows")).toArray().isEmpty();
     const bool haveSprint = sameRound(sprint) && !sprint.value(QStringLiteral("rows")).toArray().isEmpty();
     const QJsonObject weekends = ctx->store->get(QStringLiteral("weekends"));
     const QString meetingKey = py::str(weekends.value(QStringLiteral("rounds")).toObject().value(round));
-    const QJsonObject meeting = weekends.value(QStringLiteral("meetings")).toObject().value(meetingKey).toObject();
+    const QJsonObject meeting =
+        pick.isEmpty() ? weekends.value(QStringLiteral("meetings")).toObject().value(meetingKey).toObject() : pickedMeeting;
     const QJsonObject ofResults = meeting.value(QStringLiteral("results")).toObject();
 
     struct Item {
@@ -140,7 +156,7 @@ ResultsTab::ResultsTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
     for (const Item& i : items)
         if (i.id == current) picked = &i;
 
-    if (!picked || picked->kind == u"race") {
+    if ((!picked || picked->kind == u"race") && !rows.isEmpty()) {
         const QJsonObject fl = res.value(QStringLiteral("fastest")).toObject();
         if (!fl.isEmpty())
             hint(T(QStringLiteral("Fastest lap  {driver}  {time}  (lap {lap})"),
@@ -152,6 +168,10 @@ ResultsTab::ResultsTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
                 r->setToolTip(T(QStringLiteral("{name} · {status}"), {{"name", s(row, "name")}, {"status", s(row, "status")}}) +
                               (s(row, "url").isEmpty() ? QString() : T(QStringLiteral(" · Open on Wikipedia"))));
         }
+        finish();
+        return;
+    }
+    if (!picked) {   // no race result anywhere yet
         finish();
         return;
     }
@@ -193,29 +213,41 @@ ResultsTab::ResultsTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
 }
 
 DriversTab::DriversTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
-    const QJsonObject d = ctx->store->get(QStringLiteral("drivers"));
+    header(T(QStringLiteral("DRIVER STANDINGS")));
+    const RoundPick pick = roundPicker();
+    const QJsonObject d = pickedData(QStringLiteral("drivers"), QStringLiteral("pick_drivers"), pick);
     const QJsonArray rows = d.value(QStringLiteral("rows")).toArray();
     if (rows.isEmpty()) {
         hint(emptyMessage(d, T(QStringLiteral("No standings available"))));
         finish();
         return;
     }
-    header(T(QStringLiteral("DRIVER STANDINGS")));
+    if (pick.isEmpty()) seasonOverHint(s(d, "season"));
     for (const QJsonValue& rv : rows) standingRow(rv.toObject(), s(rv.toObject(), "code"), s(rv.toObject(), "team"));
     finish();
 }
 
 ConstructorsTab::ConstructorsTab(Ctx* c, QWidget* parent) : Tab(c, parent) {
-    const QJsonObject d = ctx->store->get(QStringLiteral("constructors"));
+    header(T(QStringLiteral("CONSTRUCTOR STANDINGS")));
+    const RoundPick pick = roundPicker();
+    const QJsonObject d = pickedData(QStringLiteral("constructors"), QStringLiteral("pick_constructors"), pick);
     const QJsonArray rows = d.value(QStringLiteral("rows")).toArray();
     if (rows.isEmpty()) {
         hint(emptyMessage(d, T(QStringLiteral("No standings available"))));
         finish();
         return;
     }
-    header(T(QStringLiteral("CONSTRUCTOR STANDINGS")));
+    if (pick.isEmpty()) seasonOverHint(s(d, "season"));
     for (const QJsonValue& rv : rows) standingRow(rv.toObject(), s(rv.toObject(), "name"), QString());
     finish();
+}
+
+void Tab::seasonOverHint(const QString& season) {
+    // Between seasons: the last season's final standings stay until the new one has a race.
+    const Race* race = ctx->store->race();
+    if (!race || season.isEmpty() || race->season.toInt() <= season.toInt()) return;
+    hint(T(QStringLiteral("Final {season} standings. {next} shows here after its first race."),
+           {{"season", season}, {"next", race->season}}));
 }
 
 SpoilerTab::SpoilerTab(Ctx* c, std::function<void()> reveal, QWidget* parent) : Tab(c, parent) {

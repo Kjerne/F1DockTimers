@@ -90,7 +90,9 @@ struct Row {
     int bestPart = 0;
 };
 
-Row buildRow(const QString& number, const QJsonObject& line, const QJsonObject& driver, int part) {
+// noEntries: how many cars start each qualifying part (TimingData.NoEntries, e.g. 22, 16, 10).
+Row buildRow(const QString& number, const QJsonObject& line, const QJsonObject& driver, int part,
+             const std::map<int, qint64>& noEntries = {}) {
     QString best, gap, state;
     int outPart = 0;
     Row r;
@@ -108,7 +110,15 @@ Row buildRow(const QString& number, const QJsonObject& line, const QJsonObject& 
         }
         if (line.value(QStringLiteral("KnockedOut")) == QJsonValue(true)) {
             state = QStringLiteral("out");
-            for (int p = 3; p >= 1; --p)
+            // The part a driver went out in follows from the final place: below the cars that
+            // started Q2 means out in Q1, below those that started Q3 out in Q2. That also holds
+            // for a driver who set no time in the part they went out in.
+            const qint64 place = intOr(line.value(QStringLiteral("Line")), 0);
+            for (int p = 1; p <= 2 && place > 0 && !outPart; ++p) {
+                const auto n = noEntries.find(p + 1);
+                if (n != noEntries.end() && n->second > 0 && place > n->second) outPart = p;
+            }
+            for (int p = 3; p >= 1 && !outPart; --p)
                 if (!valueOf(times.value(QString::number(p - 1))).isEmpty()) {
                     outPart = p;
                     break;
@@ -197,6 +207,10 @@ std::optional<QJsonObject> FeedState::view(qint64 now) const {
         const QJsonValue sp = timing.value(QStringLiteral("SessionPart"));
         part = truthy(sp) ? static_cast<int>(toInt(sp).value_or(0)) : 0;
     }
+    std::map<int, qint64> noEntries;   // part (1..3) -> cars starting it
+    const QJsonObject ne = obj(timing.value(QStringLiteral("NoEntries")));
+    for (int p = 1; p <= 3; ++p)
+        if (const auto n = toInt(ne.value(QString::number(p - 1)))) noEntries[p] = *n;
 
     static const QRegularExpression numRe(QStringLiteral("^\\d{1,3}$"));
     QList<Row> rows;
@@ -204,7 +218,7 @@ std::optional<QJsonObject> FeedState::view(qint64 now) const {
     for (auto it = lines.begin(); it != lines.end(); ++it) {
         if (numRe.match(it.key()).hasMatch() && it.value().isObject() && rows.size() < MAX_DRIVERS) {
             const QJsonObject drv = obj(drivers.value(it.key()));
-            rows.append(buildRow(it.key(), it.value().toObject(), drv, part));
+            rows.append(buildRow(it.key(), it.value().toObject(), drv, part, noEntries));
         }
     }
     std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
